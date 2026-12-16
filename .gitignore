@@ -1,0 +1,11 @@
+AquaFlow.exe
+AquaFlow.zip
+*.o
+*.db
+*.db-journal
+exports/*
+backups/*
+tests/*.exe
+config/google_oauth.json
+config/google_oauth.json.json
+assets/config/google_oauth.json

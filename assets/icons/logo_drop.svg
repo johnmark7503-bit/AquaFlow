@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="64" height="64" viewBox="0 0 64 64"
+     fill="none">
+  <defs>
+    <linearGradient id="aqua" x1="14" y1="8" x2="50" y2="58"
+                    gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22D3EE"/>
+      <stop offset="1" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="shine" x1="22" y1="15" x2="38" y2="49"
+                    gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <clipPath id="dropClip">
+      <path d="M32 4C27.5 12.8 14 27.8 14 40.2C14 51.2 22.1 59 32 59C41.9 59 50 51.2 50 40.2C50 27.8 36.5 12.8 32 4Z"/>
+    </clipPath>
+  </defs>
+
+  <path d="M32 4C27.5 12.8 14 27.8 14 40.2C14 51.2 22.1 59 32 59C41.9 59 50 51.2 50 40.2C50 27.8 36.5 12.8 32 4Z"
+        fill="url(#aqua)"/>
+  <path d="M32 4C27.5 12.8 14 27.8 14 40.2C14 51.2 22.1 59 32 59C41.9 59 50 51.2 50 40.2C50 27.8 36.5 12.8 32 4Z"
+        fill="url(#shine)" opacity=".55"/>
+
+  <g clip-path="url(#dropClip)">
+    <path d="M18 43C24 38.5 31 38.2 38 41.5C43 43.8 47.2 43.4 51 40.5"
+          stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round"
+          stroke-linejoin="round" opacity=".92"/>
+    <path d="M22 48.2C27.5 45.2 33.2 45.2 38.5 47.4"
+          stroke="#FFFFFF" stroke-width="1.7" stroke-linecap="round"
+          opacity=".55"/>
+  </g>
+</svg>
