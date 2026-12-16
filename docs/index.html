@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="AquaFlow is a desktop application for water consumption, household, meter reading, billing and reporting management.">
+  <title>AquaFlow — Water Consumption Management</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --navy: #10244a;
+      --blue: #2563eb;
+      --cyan: #22d3ee;
+      --ink: #17233c;
+      --muted: #64748b;
+      --surface: #f3f6fb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--surface);
+      color: var(--ink);
+      font: 16px/1.6 "Segoe UI", Arial, sans-serif;
+    }
+    header {
+      background: linear-gradient(120deg, var(--navy), #17468b);
+      color: #fff;
+      padding: 22px max(24px, calc((100% - 1080px) / 2));
+    }
+    nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      max-width: 1080px;
+      margin: auto;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; font-weight: 750; letter-spacing: .04em; }
+    .brand img { width: 42px; height: 42px; }
+    nav a, footer a { color: inherit; }
+    nav a { margin-left: 18px; text-decoration: none; }
+    nav a:hover, footer a:hover { text-decoration: underline; }
+    main { max-width: 1080px; margin: auto; padding: 76px 24px 88px; }
+    .hero {
+      display: grid;
+      grid-template-columns: minmax(0, 1.4fr) minmax(220px, .6fr);
+      align-items: center;
+      gap: 56px;
+    }
+    .eyebrow { color: var(--blue); font-size: .82rem; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+    h1 { margin: 10px 0 18px; color: var(--navy); font-size: clamp(2.5rem, 6vw, 4.5rem); line-height: 1.05; }
+    .lead { max-width: 650px; color: var(--muted); font-size: 1.18rem; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+    .button {
+      display: inline-block;
+      padding: 11px 18px;
+      border: 1px solid var(--blue);
+      border-radius: 9px;
+      background: var(--blue);
+      color: #fff;
+      font-weight: 650;
+      text-decoration: none;
+    }
+    .button.secondary { background: #fff; color: var(--blue); }
+    .water-mark {
+      display: grid;
+      place-items: center;
+      min-height: 270px;
+      border: 1px solid #dce7f5;
+      border-radius: 28px;
+      background: radial-gradient(circle at 50% 40%, #d7f7ff, #fff 68%);
+      box-shadow: 0 18px 44px #10244a12;
+    }
+    .water-mark img { width: 150px; height: 150px; }
+    .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 76px; }
+    .feature {
+      padding: 24px;
+      border: 1px solid #e1e9f3;
+      border-radius: 14px;
+      background: #fff;
+    }
+    .feature h2 { margin: 0 0 8px; color: var(--navy); font-size: 1.08rem; }
+    .feature p { margin: 0; color: var(--muted); }
+    footer { border-top: 1px solid #dce5ef; padding: 24px; color: var(--muted); text-align: center; }
+    footer a { color: var(--blue); margin: 0 8px; }
+    @media (max-width: 720px) {
+      nav { align-items: flex-start; flex-direction: column; }
+      nav a { margin: 0 14px 0 0; }
+      .hero { grid-template-columns: 1fr; gap: 28px; }
+      .water-mark { min-height: 190px; }
+      .water-mark img { width: 112px; height: 112px; }
+      .features { grid-template-columns: 1fr; margin-top: 42px; }
+      main { padding-top: 48px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <nav aria-label="Main navigation">
+      <div class="brand">
+        <img src="../assets/icons/logo_drop.svg" alt="">
+        <span>AQUAFLOW</span>
+      </div>
+      <div>
+        <a href="privacy.html">Privacy</a>
+        <a href="terms.html">Terms</a>
+        <a href="https://github.com/johnmark7503-bit/AquaFlow">GitHub</a>
+      </div>
+    </nav>
+  </header>
+  <main>
+    <section class="hero">
+      <div>
+        <div class="eyebrow">Water consumption management</div>
+        <h1>Clearer insight.<br>Smarter water use.</h1>
+        <p class="lead">
+          AquaFlow is a Windows desktop application for organizing households,
+          meter readings, water bills, payments, consumption reports and alerts
+          in one place.
+        </p>
+        <div class="actions">
+          <a class="button" href="https://github.com/johnmark7503-bit/AquaFlow">View AquaFlow on GitHub</a>
+          <a class="button secondary" href="privacy.html">How your data is handled</a>
+        </div>
+      </div>
+      <div class="water-mark" aria-hidden="true">
+        <img src="../assets/icons/logo_drop.svg" alt="">
+      </div>
+    </section>
+    <section class="features" aria-label="AquaFlow features">
+      <article class="feature">
+        <h2>Households and readings</h2>
+        <p>Keep household details and monthly meter readings together.</p>
+      </article>
+      <article class="feature">
+        <h2>Billing and payments</h2>
+        <p>Calculate bills using configured tariffs and record payments.</p>
+      </article>
+      <article class="feature">
+        <h2>Reports and alerts</h2>
+        <p>Review consumption, export reports and flag high usage.</p>
+      </article>
+    </section>
+  </main>
+  <footer>
+    <p>AquaFlow — Water Consumption Management</p>
+    <p>
+      <a href="privacy.html">Privacy Policy</a>
+      <a href="terms.html">Terms of Service</a>
+      <a href="mailto:tayyabhammad93@gmail.com">Contact</a>
+    </p>
+  </footer>
+</body>
+</html>
