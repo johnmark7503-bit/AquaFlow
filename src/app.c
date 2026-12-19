@@ -8,6 +8,7 @@
 #include <json-glib/json-glib.h>
 #include <curl/curl.h>
 #include <windows.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,6 +66,7 @@ typedef struct {
     GtkWidget *login_username;
     GtkWidget *login_password;
     GtkWidget *login_error;
+    GtkWidget *google_error;
     GtkWidget *login_button;
     GtkWidget *login_spinner;
     GtkWidget *login_view_stack;
@@ -73,6 +75,7 @@ typedef struct {
     GtkWidget *signup_password;
     GtkWidget *signup_confirm;
     GtkWidget *signup_error;
+    GtkWidget *signup_google_error;
     GtkWidget *signup_button;
     GtkWidget *google_button;
     GtkWidget *google_spinner;
@@ -80,6 +83,7 @@ typedef struct {
     GCancellable *google_cancellable;
     guint google_timeout_id;
     gboolean google_timed_out;
+    gboolean login_in_progress;
     ProfileMenu *profile_menu;
     User current_user;
     GtkWidget *settings_currency;
@@ -90,6 +94,7 @@ typedef struct {
     GtkWidget *account_name;
     GtkWidget *account_email;
     GtkWidget *account_method;
+    GtkWidget *settings_stack;
     GtkWidget *account_current_password;
     GtkWidget *account_new_password;
     GtkWidget *account_confirm_password;
@@ -115,6 +120,13 @@ typedef struct {
     char *avatar_url;
     GdkPixbuf *avatar_pixbuf;
 } GoogleProfile;
+
+static char *install_dir;
+static char *app_data_dir;
+static char *database_path;
+static char *backups_dir;
+static char *exports_dir;
+static char *google_oauth_path;
 
 typedef struct {
     AppState *state;
@@ -271,38 +283,177 @@ G_GNUC_UNUSED static void recolor_alpha_icon_to_white(GdkPixbuf *pixbuf) {
     recolor_alpha_icon(pixbuf, 255, 255, 255);
 }
 
-static char *get_executable_dir(void) {
-    char exe_path[MAX_PATH];
-    DWORD length = GetModuleFileNameA(NULL, exe_path, sizeof(exe_path));
-    if (length > 0 && length < sizeof(exe_path)) {
-        return g_path_get_dirname(exe_path);
+static char *get_install_dir(void) {
+    gunichar2 exe_path[32768];
+    DWORD length = GetModuleFileNameW(NULL, (LPWSTR)exe_path,
+                                      G_N_ELEMENTS(exe_path));
+    if (length == 0 || length >= G_N_ELEMENTS(exe_path)) return NULL;
+    char *exe_utf8 = g_utf16_to_utf8(exe_path, (glong)length,
+                                     NULL, NULL, NULL);
+    if (!exe_utf8) return NULL;
+    char *exe_dir = g_path_get_dirname(exe_utf8);
+    g_free(exe_utf8);
+    char *exe_dir_name = g_path_get_basename(exe_dir);
+    gboolean exe_in_bin =
+        g_ascii_strcasecmp(exe_dir_name, "bin") == 0;
+    g_free(exe_dir_name);
+    if (exe_in_bin) {
+        char *root_dir = g_path_get_dirname(exe_dir);
+        g_free(exe_dir);
+        return root_dir;
     }
-    return g_get_current_dir();
+    return exe_dir;
 }
 
-static char *resolve_icon_path(const char *relative_path) {
+static char *resolve_install_path(const char *relative_path) {
     if (g_path_is_absolute(relative_path)) {
         return g_strdup(relative_path);
     }
+    return install_dir
+               ? g_build_filename(install_dir, relative_path, NULL)
+               : NULL;
+}
 
-    char *exe_dir = get_executable_dir();
-    char *exe_path = g_build_filename(exe_dir, relative_path, NULL);
-    g_free(exe_dir);
-    if (g_file_test(exe_path, G_FILE_TEST_EXISTS)) return exe_path;
+static gboolean copy_file_if_missing(const char *source_path,
+                                    const char *target_path,
+                                    GError **error) {
+    if (!g_file_test(source_path, G_FILE_TEST_IS_REGULAR) ||
+        g_file_test(target_path, G_FILE_TEST_EXISTS))
+        return TRUE;
+    GFile *source = g_file_new_for_path(source_path);
+    GFile *target = g_file_new_for_path(target_path);
+    gboolean copied = g_file_copy(source, target, G_FILE_COPY_NONE,
+                                  NULL, NULL, NULL, error);
+    g_object_unref(source);
+    g_object_unref(target);
+    return copied;
+}
 
-    char *cwd = g_get_current_dir();
-    char *cwd_path = g_build_filename(cwd, relative_path, NULL);
-    g_free(cwd);
-    if (g_file_test(cwd_path, G_FILE_TEST_EXISTS)) {
-        g_free(exe_path);
-        return cwd_path;
+static gboolean initialize_app_paths(GError **error) {
+    install_dir = get_install_dir();
+    if (!install_dir) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Could not determine AquaFlow's installation directory.");
+        return FALSE;
     }
-    g_free(cwd_path);
-    return exe_path;
+    const char *user_data = g_getenv("APPDATA");
+    if (!user_data || !*user_data) user_data = g_get_user_data_dir();
+    if (!user_data || !*user_data) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Could not determine the current user's AppData directory.");
+        return FALSE;
+    }
+    app_data_dir = g_build_filename(user_data, "AquaFlow", NULL);
+    char *config_dir = g_build_filename(app_data_dir, "config", NULL);
+    database_path = g_build_filename(app_data_dir, "aquaflow.db", NULL);
+    backups_dir = g_build_filename(app_data_dir, "backups", NULL);
+    exports_dir = g_build_filename(app_data_dir, "exports", NULL);
+    google_oauth_path =
+        g_build_filename(config_dir, "google_oauth.json", NULL);
+    const char *directories[] = {
+        app_data_dir, config_dir, backups_dir, exports_dir
+    };
+    for (gsize i = 0; i < G_N_ELEMENTS(directories); ++i) {
+        if (g_mkdir_with_parents(directories[i], 0700) != 0) {
+            int saved_errno = errno;
+            g_set_error(error, G_FILE_ERROR,
+                        g_file_error_from_errno(saved_errno),
+                        "Could not create AquaFlow data directory '%s': %s",
+                        directories[i], g_strerror(saved_errno));
+            g_free(config_dir);
+            return FALSE;
+        }
+    }
+    g_free(config_dir);
+
+    char *glib_data_dir =
+        g_build_filename(g_get_user_data_dir(), "AquaFlow", NULL);
+    char *old_database =
+        g_build_filename(glib_data_dir, "aquaflow.db", NULL);
+    gboolean copied = copy_file_if_missing(old_database, database_path,
+                                            error);
+    g_free(old_database);
+    char *old_oauth =
+        g_build_filename(glib_data_dir, "config", "google_oauth.json", NULL);
+    if (copied)
+        copied = copy_file_if_missing(old_oauth, google_oauth_path, error);
+    g_free(old_oauth);
+    g_free(glib_data_dir);
+    if (!copied) return FALSE;
+
+    char *legacy_database =
+        resolve_install_path("database/aquaflow.db");
+    copied = copy_file_if_missing(legacy_database, database_path, error);
+    g_free(legacy_database);
+    if (!copied) return FALSE;
+
+    char *legacy_oauth = resolve_install_path("config/google_oauth.json");
+    copied = copy_file_if_missing(legacy_oauth, google_oauth_path, error);
+    g_free(legacy_oauth);
+    return copied;
+}
+
+static gboolean configure_gtk_runtime(GError **error) {
+    if (!g_setenv("GTK_DATA_PREFIX", install_dir, TRUE) ||
+        !g_setenv("GTK_EXE_PREFIX", install_dir, TRUE)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Could not configure GTK's installation paths.");
+        return FALSE;
+    }
+    char *schemas_dir = g_build_filename(
+        install_dir, "share", "glib-2.0", "schemas", NULL);
+    char *share_dir = g_build_filename(install_dir, "share", NULL);
+    char *pixbuf_dir = g_build_filename(
+        install_dir, "lib", "gdk-pixbuf-2.0", "2.10.0", NULL);
+    char *pixbuf_loaders = g_build_filename(pixbuf_dir, "loaders", NULL);
+    char *pixbuf_cache = g_build_filename(pixbuf_dir, "loaders.cache", NULL);
+    char *gio_modules = g_build_filename(
+        install_dir, "lib", "gio", "modules", NULL);
+    char *fontconfig_dir = g_build_filename(
+        install_dir, "etc", "fonts", NULL);
+    char *fontconfig_file = g_build_filename(
+        fontconfig_dir, "fonts.conf", NULL);
+
+    gboolean ok =
+        g_setenv("GSETTINGS_SCHEMA_DIR", schemas_dir, TRUE) &&
+        g_setenv("XDG_DATA_DIRS", share_dir, TRUE);
+    if (g_file_test(fontconfig_file, G_FILE_TEST_IS_REGULAR)) {
+        ok = ok && g_setenv("FONTCONFIG_PATH", fontconfig_dir, TRUE) &&
+             g_setenv("FONTCONFIG_FILE", fontconfig_file, TRUE);
+    }
+    if (g_file_test(pixbuf_loaders, G_FILE_TEST_IS_DIR) &&
+        g_file_test(pixbuf_cache, G_FILE_TEST_IS_REGULAR)) {
+        ok = ok && g_setenv("GDK_PIXBUF_MODULEDIR", pixbuf_loaders, TRUE) &&
+             g_setenv("GDK_PIXBUF_MODULE_FILE", pixbuf_cache, TRUE);
+    }
+    if (g_file_test(gio_modules, G_FILE_TEST_IS_DIR))
+        ok = ok && g_setenv("GIO_MODULE_DIR", gio_modules, TRUE);
+    g_free(schemas_dir);
+    g_free(share_dir);
+    g_free(pixbuf_dir);
+    g_free(pixbuf_loaders);
+    g_free(pixbuf_cache);
+    g_free(gio_modules);
+    g_free(fontconfig_dir);
+    g_free(fontconfig_file);
+    if (!ok) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
+                    "Could not configure GTK runtime data directories.");
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void report_startup_error(const char *title, const char *message) {
+    if (GetConsoleWindow()) {
+        fprintf(stderr, "%s: %s\n", title, message);
+    } else {
+        MessageBoxA(NULL, message, title, MB_OK | MB_ICONERROR);
+    }
 }
 
 static GdkPixbuf *load_icon_pixbuf(const char *relative_path, int size) {
-    char *icon_path = resolve_icon_path(relative_path);
+    char *icon_path = resolve_install_path(relative_path);
 
     GError *error = NULL;
     GdkPixbuf *pixbuf =
@@ -1020,12 +1171,16 @@ static void on_export(GtkButton *button, AppState *state) {
         GTK_EDITABLE(state->report_month)), &month);
     core_parse_int(gtk_editable_get_text(
         GTK_EDITABLE(state->report_year)), &year);
-    g_mkdir_with_parents("exports", 0700);
-    if (!db_export_csv("exports/aquaflow_report.csv", month, year))
+    char *path = g_build_filename(exports_dir, "aquaflow_report.csv", NULL);
+    if (!db_export_csv(path, month, year))
         show_error(GTK_WINDOW(state->window), "Could not export report");
-    else
+    else {
+        char *message = g_strdup_printf("Saved to %s", path);
         show_message(GTK_WINDOW(state->window), "Report exported",
-                     "Saved to exports/aquaflow_report.csv");
+                     message);
+        g_free(message);
+    }
+    g_free(path);
 }
 
 static void print_begin(GtkPrintOperation *operation,
@@ -1146,18 +1301,19 @@ static void on_settings_save(GtkButton *button, AppState *state) {
 
 static void on_backup(GtkButton *button, AppState *state) {
     (void)button;
-    g_mkdir_with_parents("backups", 0700);
     GDateTime *now = g_date_time_new_now_local();
     char *stamp = g_date_time_format(now, "%Y%m%d_%H%M%S");
-    char path[256];
-    snprintf(path, sizeof(path), "backups/aquaflow_%s.db", stamp);
+    char *filename = g_strdup_printf("aquaflow_%s.db", stamp);
+    char *path = g_build_filename(backups_dir, filename, NULL);
     if (!db_backup(path))
         show_error(GTK_WINDOW(state->window), "Could not create backup");
     else {
-        char message[300];
-        snprintf(message, sizeof(message), "Backup saved to %s", path);
+        char *message = g_strdup_printf("Backup saved to %s", path);
         show_message(GTK_WINDOW(state->window), "Backup complete", message);
+        g_free(message);
     }
+    g_free(path);
+    g_free(filename);
     g_free(stamp);
     g_date_time_unref(now);
 }
@@ -2066,23 +2222,48 @@ static void on_settings_nav(GtkButton *button, GtkStack *stack) {
 
 static void on_account_save(GtkButton *button, AppState *state) {
     (void)button;
-    const char *name =
-        gtk_editable_get_text(GTK_EDITABLE(state->account_name));
-    if (!*name) {
+    const char *name = gtk_editable_get_text(GTK_EDITABLE(state->account_name));
+    const char *email = gtk_editable_get_text(GTK_EDITABLE(state->account_email));
+    char *trimmed_name = g_strdup(name);
+    char *trimmed_email = g_strdup(email);
+    g_strstrip(trimmed_name);
+    g_strstrip(trimmed_email);
+    if (!*trimmed_name) {
         show_message(GTK_WINDOW(state->window), "Invalid name",
                      "Name cannot be empty.");
+        g_free(trimmed_name);
+        g_free(trimmed_email);
         return;
     }
-    if (!db_user_update_name(state->current_user.id, name)) {
-        show_error(GTK_WINDOW(state->window), "Could not update account");
+    if (!g_regex_match_simple("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", trimmed_email,
+                               G_REGEX_DEFAULT, G_REGEX_MATCH_DEFAULT)) {
+        show_message(GTK_WINDOW(state->window), "Invalid email",
+                     "Enter a valid email address.");
+        g_free(trimmed_name);
+        g_free(trimmed_email);
+        return;
+    }
+    if (!db_user_update_profile(state->current_user.id, trimmed_name,
+                                trimmed_email)) {
+        g_printerr("AquaFlow: account save failed: %s\n", db_error());
+        show_message(GTK_WINDOW(state->window), "Could not update account",
+                     db_error());
+        g_free(trimmed_name);
+        g_free(trimmed_email);
         return;
     }
     snprintf(state->current_user.name, sizeof(state->current_user.name),
-             "%s", name);
-    profile_menu_set_user(state->profile_menu, name,
-                          state->current_user.email);
+             "%s", trimmed_name);
+    snprintf(state->current_user.email, sizeof(state->current_user.email),
+             "%s", trimmed_email);
+    gtk_editable_set_text(GTK_EDITABLE(state->account_name), trimmed_name);
+    gtk_editable_set_text(GTK_EDITABLE(state->account_email), trimmed_email);
+    profile_menu_set_user(state->profile_menu, trimmed_name,
+                          trimmed_email);
+    g_free(trimmed_name);
+    g_free(trimmed_email);
     show_message(GTK_WINDOW(state->window), "Saved",
-                 "Account name updated.");
+                 "Account name and email updated.");
 }
 
 static void on_change_password(GtkButton *button, AppState *state) {
@@ -2126,7 +2307,14 @@ static void on_delete_account(GtkButton *button, AppState *state) {
     gtk_window_destroy(dialog);
     if (response == GTK_RESPONSE_YES &&
         db_user_delete(state->current_user.id)) {
-        on_logout(NULL, state);
+        memset(&state->current_user, 0, sizeof(state->current_user));
+        profile_menu_set_user(state->profile_menu, "", "");
+        gtk_editable_set_text(GTK_EDITABLE(state->login_password), "");
+        gtk_stack_set_visible_child_name(GTK_STACK(state->root_stack), "login");
+    } else if (response == GTK_RESPONSE_YES) {
+        g_printerr("AquaFlow: delete account failed: %s\n", db_error());
+        show_message(GTK_WINDOW(state->window), "Could not delete account",
+                     db_error());
     }
 }
 
@@ -2146,22 +2334,32 @@ static void on_restore_file_selected(GObject *source,
         return;
     }
     char *source_path = g_file_get_path(file);
-    g_object_unref(file);
+    if (!source_path) {
+        show_message(GTK_WINDOW(state->window), "Restore failed",
+                     "The selected backup is not a local file.");
+        g_object_unref(file);
+        return;
+    }
     db_close();
-    g_remove("database/aquaflow.db");
     GFile *source_file = g_file_new_for_path(source_path);
-    GFile *target = g_file_new_for_path("database/aquaflow.db");
-    if (!g_file_copy(source_file, target, G_FILE_COPY_OVERWRITE,
-                     NULL, NULL, NULL, &error)) {
+    GFile *target = g_file_new_for_path(database_path);
+    gboolean copied = g_file_copy(source_file, target, G_FILE_COPY_OVERWRITE,
+                                  NULL, NULL, NULL, &error);
+    if (!copied) {
         show_message(GTK_WINDOW(state->window), "Restore failed",
                      error ? error->message : "Could not restore backup.");
         g_clear_error(&error);
+        if (!db_open(database_path))
+            show_message(GTK_WINDOW(state->window), "Database error",
+                         db_error());
+    } else if (!db_open(database_path) || !db_init()) {
+        show_message(GTK_WINDOW(state->window), "Database error",
+                     db_error());
     } else {
-        db_open("database/aquaflow.db");
-        db_init();
         show_message(GTK_WINDOW(state->window), "Restore complete",
                      "Database restored.");
     }
+    g_object_unref(file);
     g_object_unref(source_file);
     g_object_unref(target);
     g_free(source_path);
@@ -2179,7 +2377,7 @@ static void on_restore_backup(GtkButton *button, AppState *state) {
 static void on_open_backup_folder(GtkButton *button, AppState *state) {
     (void)button;
     (void)state;
-    GFile *folder = g_file_new_for_path("backups");
+    GFile *folder = g_file_new_for_path(backups_dir);
     char *uri = g_file_get_uri(folder);
     g_app_info_launch_default_for_uri(uri, NULL, NULL);
     g_free(uri);
@@ -2208,6 +2406,26 @@ static void on_check_updates(GtkButton *button, AppState *state) {
                  "You are up to date.");
 }
 
+static void refresh_account_fields(AppState *state) {
+    if (state->account_name)
+        gtk_editable_set_text(GTK_EDITABLE(state->account_name),
+                              state->current_user.name);
+    if (state->account_email)
+        gtk_editable_set_text(GTK_EDITABLE(state->account_email),
+                              state->current_user.email);
+    if (state->account_email)
+        gtk_widget_set_sensitive(
+            state->account_email,
+            g_strcmp0(state->current_user.auth_provider, "google") != 0);
+    if (state->account_method) {
+        const char *method =
+            g_strcmp0(state->current_user.auth_provider, "google") == 0
+                ? "Google"
+                : "Email & Password";
+        gtk_label_set_text(GTK_LABEL(state->account_method), method);
+    }
+}
+
 static GtkWidget *create_settings_page(AppState *state) {
     GtkWidget *page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_set_margin_start(page, 24);
@@ -2224,6 +2442,7 @@ static GtkWidget *create_settings_page(AppState *state) {
     GtkWidget *nav = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(nav, "settings-nav");
     GtkWidget *content = gtk_stack_new();
+    state->settings_stack = content;
     gtk_widget_set_hexpand(content, TRUE);
     gtk_widget_set_vexpand(content, FALSE);
 
@@ -2249,16 +2468,13 @@ static GtkWidget *create_settings_page(AppState *state) {
     GtkWidget *account = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_widget_add_css_class(account, "settings-card");
     state->account_name = gtk_entry_new();
-    gtk_editable_set_text(GTK_EDITABLE(state->account_name),
-                          state->current_user.name);
     state->account_email = gtk_entry_new();
-    gtk_editable_set_text(GTK_EDITABLE(state->account_email),
-                          state->current_user.email);
-    gtk_widget_set_sensitive(state->account_email, FALSE);
     state->account_method = make_label(
-        state->current_user.auth_provider, "settings-value");
+        "Email & Password", "settings-value");
     gtk_box_append(GTK_BOX(account),
                    make_label("Account", "section-title"));
+    gtk_box_append(GTK_BOX(account),
+                   make_label("Role: Admin", "settings-value"));
     gtk_box_append(GTK_BOX(account), make_label("Name", "settings-label"));
     gtk_box_append(GTK_BOX(account), state->account_name);
     gtk_box_append(GTK_BOX(account), make_label("Email", "settings-label"));
@@ -2397,9 +2613,9 @@ static GtkWidget *create_settings_page(AppState *state) {
     gtk_box_append(GTK_BOX(database),
                    make_label("Database", "section-title"));
     gtk_box_append(GTK_BOX(database),
-                   make_label("database/aquaflow.db", "settings-value"));
+                   make_label(database_path, "settings-value"));
     GFile *database_file =
-        g_file_new_for_path("database/aquaflow.db");
+        g_file_new_for_path(database_path);
     GFileInfo *file_info =
         g_file_query_info(database_file, G_FILE_ATTRIBUTE_STANDARD_SIZE,
                           G_FILE_QUERY_INFO_NONE, NULL, NULL);
@@ -2466,6 +2682,7 @@ static GtkWidget *create_settings_page(AppState *state) {
     gtk_stack_add_named(GTK_STACK(content), about, "about");
 
     gtk_stack_set_visible_child_name(GTK_STACK(content), "account");
+    refresh_account_fields(state);
     return page;
 }
 
@@ -2500,10 +2717,150 @@ static void on_nav(GtkButton *button, AppState *state) {
     gtk_label_set_text(GTK_LABEL(state->page_title), title);
 }
 
+static void clear_logged_in_user(AppState *state) {
+    memset(&state->current_user, 0, sizeof(state->current_user));
+    profile_menu_set_user(state->profile_menu, "", "");
+    profile_menu_set_photo(state->profile_menu, NULL);
+    if (state->account_name)
+        gtk_editable_set_text(GTK_EDITABLE(state->account_name), "");
+    if (state->account_email)
+        gtk_editable_set_text(GTK_EDITABLE(state->account_email), "");
+    gtk_editable_set_text(GTK_EDITABLE(state->login_password), "");
+    gtk_editable_set_text(GTK_EDITABLE(state->login_username), "");
+    gtk_stack_set_visible_child_name(GTK_STACK(state->root_stack), "login");
+}
+
 static void on_logout(GtkButton *button, AppState *state) {
     (void)button;
-    gtk_editable_set_text(GTK_EDITABLE(state->login_password), "");
-    gtk_stack_set_visible_child_name(GTK_STACK(state->root_stack), "login");
+    GtkWidget *confirm = gtk_label_new("Log out of AquaFlow?");
+    GtkWidget *ok = NULL, *cancel = NULL;
+    GtkWindow *dialog = make_dialog_window(
+        GTK_WINDOW(state->window), "Logout", confirm,
+        "Logout", GTK_RESPONSE_YES, "Cancel", GTK_RESPONSE_CANCEL,
+        &ok, &cancel);
+    int response = run_window(dialog, ok, cancel);
+    gtk_window_destroy(dialog);
+    if (response == GTK_RESPONSE_YES)
+        clear_logged_in_user(state);
+}
+
+static void open_account_settings(AppState *state) {
+    refresh_account_fields(state);
+    if (state->settings_stack)
+        gtk_stack_set_visible_child_name(GTK_STACK(state->settings_stack),
+                                         "account");
+    gtk_stack_set_visible_child_name(GTK_STACK(state->stack), "settings");
+    gtk_label_set_text(GTK_LABEL(state->page_title), "Settings");
+}
+
+static void on_profile_my_profile(GtkButton *button, AppState *state) {
+    (void)button;
+    open_account_settings(state);
+}
+
+static void on_profile_account_settings(GtkButton *button, AppState *state) {
+    (void)button;
+    open_account_settings(state);
+}
+
+static void on_profile_change_password(GtkButton *button, AppState *state) {
+    (void)button;
+    if (g_strcmp0(state->current_user.auth_provider, "google") == 0) {
+        show_message(GTK_WINDOW(state->window), "Google account",
+                     "This account uses Google login and has no AquaFlow password.");
+        return;
+    }
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_box_append(GTK_BOX(content),
+                   make_label("Change Password", "section-title"));
+    GtkWidget *current = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(current), "Current password");
+    gtk_entry_set_visibility(GTK_ENTRY(current), FALSE);
+    GtkWidget *new_password = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(new_password), "New password");
+    gtk_entry_set_visibility(GTK_ENTRY(new_password), FALSE);
+    GtkWidget *confirm_password = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(confirm_password),
+                                    "Confirm new password");
+    gtk_entry_set_visibility(GTK_ENTRY(confirm_password), FALSE);
+    gtk_box_append(GTK_BOX(content),
+                   make_label("Current password", "settings-label"));
+    gtk_box_append(GTK_BOX(content), current);
+    gtk_box_append(GTK_BOX(content),
+                   make_label("New password", "settings-label"));
+    gtk_box_append(GTK_BOX(content), new_password);
+    gtk_box_append(GTK_BOX(content),
+                   make_label("Confirm password", "settings-label"));
+    gtk_box_append(GTK_BOX(content), confirm_password);
+    GtkWidget *ok = NULL, *cancel = NULL;
+    GtkWindow *dialog = make_dialog_window(
+        GTK_WINDOW(state->window), "Change Password", content,
+        "Change", GTK_RESPONSE_OK, "Cancel", GTK_RESPONSE_CANCEL,
+        &ok, &cancel);
+    int response = run_window(dialog, ok, cancel);
+    char *current_text =
+        g_strdup(gtk_editable_get_text(GTK_EDITABLE(current)));
+    char *new_text =
+        g_strdup(gtk_editable_get_text(GTK_EDITABLE(new_password)));
+    char *confirm_text =
+        g_strdup(gtk_editable_get_text(GTK_EDITABLE(confirm_password)));
+    gtk_window_destroy(dialog);
+    if (response != GTK_RESPONSE_OK) {
+        g_free(current_text);
+        g_free(new_text);
+        g_free(confirm_text);
+        return;
+    }
+    if (strlen(new_text) < 8) {
+        show_message(GTK_WINDOW(state->window), "Invalid password",
+                     "New password must be at least 8 characters.");
+        g_free(current_text);
+        g_free(new_text);
+        g_free(confirm_text);
+        return;
+    }
+    if (strcmp(new_text, confirm_text) != 0) {
+        show_message(GTK_WINDOW(state->window), "Invalid password",
+                     "Passwords do not match.");
+        g_free(current_text);
+        g_free(new_text);
+        g_free(confirm_text);
+        return;
+    }
+    if (!db_user_change_password(state->current_user.id, current_text,
+                                 new_text)) {
+        g_printerr("AquaFlow: password change failed: %s\n", db_error());
+        show_message(GTK_WINDOW(state->window), "Could not change password",
+                     "Current password is incorrect or the password could not be saved.");
+        g_free(current_text);
+        g_free(new_text);
+        g_free(confirm_text);
+        return;
+    }
+    g_free(current_text);
+    g_free(new_text);
+    g_free(confirm_text);
+    show_message(GTK_WINDOW(state->window), "Saved",
+                 "Password changed.");
+}
+
+static void on_profile_help(GtkButton *button, AppState *state) {
+    (void)button;
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_box_append(GTK_BOX(content),
+                   make_label("Help & Support", "section-title"));
+    gtk_box_append(GTK_BOX(content),
+                   make_label("AquaFlow 1.0", "settings-value"));
+    gtk_box_append(GTK_BOX(content),
+                   make_label("Support: support@aquaflow.example",
+                              "page-subtitle"));
+    GtkWidget *ok = NULL, *cancel = NULL;
+    GtkWindow *dialog = make_dialog_window(
+        GTK_WINDOW(state->window), "Help & Support", content,
+        "Close", GTK_RESPONSE_OK, NULL, GTK_RESPONSE_CANCEL,
+        &ok, &cancel);
+    run_window(dialog, ok, cancel);
+    gtk_window_destroy(dialog);
 }
 
 static void google_config_free(GoogleOAuthConfig *config) {
@@ -2526,14 +2883,22 @@ static void google_profile_free(GoogleProfile *profile) {
     g_free(profile);
 }
 
+static GtkWidget *current_google_error_label(AppState *state) {
+    const char *view = gtk_stack_get_visible_child_name(
+        GTK_STACK(state->login_view_stack));
+    return g_strcmp0(view, "signup") == 0
+               ? state->signup_google_error
+               : state->google_error;
+}
+
+static void clear_google_errors(AppState *state) {
+    gtk_widget_set_visible(state->google_error, FALSE);
+    gtk_widget_set_visible(state->signup_google_error, FALSE);
+}
+
 static gboolean load_google_config(GoogleOAuthConfig **out, GError **error) {
-    char *path = resolve_icon_path("assets/config/google_oauth.json");
+    char *path = g_strdup(google_oauth_path);
     gboolean exists = g_file_test(path, G_FILE_TEST_EXISTS);
-    if (!exists) {
-        g_free(path);
-        path = resolve_icon_path("config/google_oauth.json");
-        exists = g_file_test(path, G_FILE_TEST_EXISTS);
-    }
     g_printerr("Google OAuth: config path=%s, found=%s\n",
                path, exists ? "yes" : "no");
     char *contents = NULL;
@@ -2545,7 +2910,7 @@ static gboolean load_google_config(GoogleOAuthConfig **out, GError **error) {
             g_clear_error(error);
             g_set_error(error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
                         "Google login is not configured. "
-                        "Add config/google_oauth.json.");
+                        "Add %s.", google_oauth_path);
         }
         return FALSE;
     }
@@ -3305,18 +3670,21 @@ static void google_oauth_complete(GObject *source, GAsyncResult *result,
                                          profile->avatar_url, &user)) {
             state->current_user = user;
             profile_menu_set_user(state->profile_menu, user.name, user.email);
+            refresh_account_fields(state);
             profile_menu_set_photo(state->profile_menu, NULL);
             if (profile->avatar_pixbuf) {
                 profile_menu_set_photo(state->profile_menu,
                                        profile->avatar_pixbuf);
             }
             gtk_widget_set_visible(state->login_error, FALSE);
+            clear_google_errors(state);
             gtk_stack_set_visible_child_name(GTK_STACK(state->root_stack),
                                              "app");
         } else {
-            gtk_label_set_text(GTK_LABEL(state->login_error),
+            GtkWidget *error_label = current_google_error_label(state);
+            gtk_label_set_text(GTK_LABEL(error_label),
                                "Could not save the Google account.");
-            gtk_widget_set_visible(state->login_error, TRUE);
+            gtk_widget_set_visible(error_label, TRUE);
         }
         google_profile_free(profile);
     } else {
@@ -3349,8 +3717,9 @@ static void google_oauth_complete(GObject *source, GAsyncResult *result,
         } else if (error && error->message) {
             message = error->message;
         }
-        gtk_label_set_text(GTK_LABEL(state->login_error), message);
-        gtk_widget_set_visible(state->login_error, TRUE);
+        GtkWidget *error_label = current_google_error_label(state);
+        gtk_label_set_text(GTK_LABEL(error_label), message);
+        gtk_widget_set_visible(error_label, TRUE);
     }
     if (error) g_error_free(error);
     g_clear_object(&state->google_cancellable);
@@ -3359,6 +3728,7 @@ static void google_oauth_complete(GObject *source, GAsyncResult *result,
 
 static void google_login_start(AppState *state) {
     gtk_widget_set_visible(state->login_error, FALSE);
+    clear_google_errors(state);
     gtk_widget_set_visible(state->google_spinner, TRUE);
     gtk_spinner_start(GTK_SPINNER(state->google_spinner));
     gtk_widget_set_visible(state->google_cancel_button, TRUE);
@@ -3400,14 +3770,18 @@ static void on_signin_view(GtkButton *button, AppState *state) {
 
 static void on_create_account(GtkButton *button, AppState *state) {
     (void)button;
-    const char *name =
-        gtk_editable_get_text(GTK_EDITABLE(state->signup_name));
-    const char *email =
-        gtk_editable_get_text(GTK_EDITABLE(state->signup_email));
-    const char *password =
-        gtk_editable_get_text(GTK_EDITABLE(state->signup_password));
-    const char *confirm =
-        gtk_editable_get_text(GTK_EDITABLE(state->signup_confirm));
+    char *name = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(state->signup_name)));
+    char *email = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(state->signup_email)));
+    char *password = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(state->signup_password)));
+    char *confirm = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(state->signup_confirm)));
+    g_strstrip(name);
+    g_strstrip(email);
+    g_strstrip(password);
+    g_strstrip(confirm);
     const char *error = NULL;
     if (!*name || !*email || !*password || !*confirm) {
         error = "Complete all fields.";
@@ -3423,6 +3797,10 @@ static void on_create_account(GtkButton *button, AppState *state) {
     if (error) {
         gtk_label_set_text(GTK_LABEL(state->signup_error), error);
         gtk_widget_set_visible(state->signup_error, TRUE);
+        g_free(name);
+        g_free(email);
+        g_free(password);
+        g_free(confirm);
         return;
     }
 
@@ -3431,10 +3809,19 @@ static void on_create_account(GtkButton *button, AppState *state) {
         gtk_label_set_text(GTK_LABEL(state->signup_error),
                            "Account created, but sign-in failed.");
         gtk_widget_set_visible(state->signup_error, TRUE);
+        g_free(name);
+        g_free(email);
+        g_free(password);
+        g_free(confirm);
         return;
     }
+    g_free(name);
+    g_free(email);
+    g_free(password);
+    g_free(confirm);
     state->current_user = user;
     profile_menu_set_user(state->profile_menu, user.name, user.email);
+    refresh_account_fields(state);
     gtk_stack_set_visible_child_name(GTK_STACK(state->root_stack), "app");
 }
 
@@ -3460,19 +3847,33 @@ static gboolean login_check_timeout(gpointer data) {
     User user;
     gboolean valid = db_user_auth(request->username, request->password,
                                   &user);
+    // DEBUG: Report the database authentication result without logging credentials.
+    g_print("DEBUG: sign-in query result=%s\n", valid ? "success" : "failure");
+    if (!valid) {
+        // DEBUG: Distinguish an unknown user, a wrong password, and database errors.
+        g_print("DEBUG: sign-in failure reason=%s\n", db_error());
+    }
     gtk_spinner_stop(GTK_SPINNER(state->login_spinner));
     gtk_widget_set_visible(state->login_spinner, FALSE);
-    gtk_widget_set_sensitive(state->login_button, TRUE);
+    state->login_in_progress = FALSE;
 
     if (valid) {
         state->current_user = user;
         profile_menu_set_user(state->profile_menu, user.name, user.email);
+        refresh_account_fields(state);
         gtk_widget_set_visible(state->login_error, FALSE);
         gtk_editable_set_text(GTK_EDITABLE(state->login_password), "");
         gtk_stack_set_visible_child_name(GTK_STACK(state->root_stack), "app");
+        gtk_window_present(GTK_WINDOW(state->window));
     } else {
-        gtk_label_set_text(GTK_LABEL(state->login_error),
-                           "Invalid username/email or password.");
+        const char *reason = db_error();
+        char *message =
+            g_strcmp0(reason, "User not found") == 0 ||
+                    g_strcmp0(reason, "Wrong password") == 0
+                ? g_strdup("Invalid username/email or password.")
+                : g_strdup_printf("Sign in failed: %s", reason);
+        gtk_label_set_text(GTK_LABEL(state->login_error), message);
+        g_free(message);
         gtk_widget_set_visible(state->login_error, TRUE);
     }
     g_free(request->username);
@@ -3483,25 +3884,46 @@ static gboolean login_check_timeout(gpointer data) {
 
 static void on_login(GtkButton *button, AppState *state) {
     (void)button;
-    const char *username =
-        gtk_editable_get_text(GTK_EDITABLE(state->login_username));
-    const char *password =
-        gtk_editable_get_text(GTK_EDITABLE(state->login_password));
+    // DEBUG: Confirm the Sign in button or an entry's activate signal reached this handler.
+    g_print("DEBUG: sign-in callback entered\n");
+    if (state->login_in_progress) return;
+    gtk_label_set_text(GTK_LABEL(state->login_error), "");
+    gtk_widget_set_visible(state->login_error, FALSE);
+    clear_google_errors(state);
+
+    char *username = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(state->login_username)));
+    char *password = g_strdup(gtk_editable_get_text(
+        GTK_EDITABLE(state->login_password)));
+    g_strstrip(username);
+    g_strstrip(password);
+    // DEBUG: Username length is useful for diagnosing empty/incorrect entry data.
+    g_print("DEBUG: sign-in username length=%" G_GSIZE_FORMAT "\n",
+            strlen(username));
     if (!*username || !*password) {
         gtk_label_set_text(GTK_LABEL(state->login_error),
                            "Enter your username/email and password.");
         gtk_widget_set_visible(state->login_error, TRUE);
+        // DEBUG: Identify validation failures before the database query.
+        g_print("DEBUG: sign-in failure reason=%s\n",
+                !*username ? "empty username" : "empty password");
+        g_free(username);
+        g_free(password);
         return;
     }
     LoginRequest *request = g_new0(LoginRequest, 1);
     request->state = state;
-    request->username = g_strdup(username);
-    request->password = g_strdup(password);
-    gtk_widget_set_visible(state->login_error, FALSE);
+    request->username = username;
+    request->password = password;
     gtk_widget_set_visible(state->login_spinner, TRUE);
     gtk_spinner_start(GTK_SPINNER(state->login_spinner));
-    gtk_widget_set_sensitive(state->login_button, FALSE);
+    state->login_in_progress = TRUE;
     g_timeout_add(150, login_check_timeout, request);
+}
+
+static void on_login_activate(GtkEntry *entry, AppState *state) {
+    (void)entry;
+    on_login(NULL, state);
 }
 
 static GtkWidget *make_nav_button(const char *label, const char *name,
@@ -3530,7 +3952,7 @@ static GtkWidget *build_sidebar(AppState *state) {
     gtk_widget_set_vexpand(sidebar, TRUE);
     gtk_box_set_spacing(GTK_BOX(sidebar), 0);
     char *logo_path =
-        resolve_icon_path("assets/icons/logo_drop.png");
+        resolve_install_path("assets/icons/logo_drop.png");
     gtk_box_append(GTK_BOX(sidebar), brand_header_new(logo_path));
     g_free(logo_path);
     const char *labels[] = {
@@ -3653,6 +4075,18 @@ static GtkWidget *build_header(AppState *state) {
     state->profile_menu =
         profile_menu_new("Tayyab", "johnmark7503@gmail.com",
                          (ProfileMenuCallback)on_logout, state);
+    profile_menu_set_item_callback(state->profile_menu, "My Profile",
+                                   (ProfileMenuCallback)on_profile_my_profile,
+                                   state);
+    profile_menu_set_item_callback(
+        state->profile_menu, "Account Settings",
+        (ProfileMenuCallback)on_profile_account_settings, state);
+    profile_menu_set_item_callback(
+        state->profile_menu, "Change Password",
+        (ProfileMenuCallback)on_profile_change_password, state);
+    profile_menu_set_item_callback(state->profile_menu, "Help & Support",
+                                   (ProfileMenuCallback)on_profile_help,
+                                   state);
     gtk_box_append(GTK_BOX(header),
                    profile_menu_get_widget(state->profile_menu));
 
@@ -3724,6 +4158,8 @@ static GtkWidget *build_login_page(AppState *state) {
                                       GTK_ENTRY_ICON_PRIMARY,
                                       "mail-symbolic");
     gtk_box_append(GTK_BOX(card), state->login_username);
+    g_signal_connect(state->login_username, "activate",
+                     G_CALLBACK(on_login_activate), state);
 
     GtkWidget *password_overlay = gtk_overlay_new();
     state->login_password = gtk_entry_new();
@@ -3752,6 +4188,8 @@ static GtkWidget *build_login_page(AppState *state) {
     gtk_overlay_add_overlay(GTK_OVERLAY(password_overlay),
                             password_toggle);
     gtk_box_append(GTK_BOX(card), password_overlay);
+    g_signal_connect(state->login_password, "activate",
+                     G_CALLBACK(on_login_activate), state);
 
     GtkWidget *options = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget *remember = gtk_check_button_new_with_label("Remember me");
@@ -3814,6 +4252,9 @@ static GtkWidget *build_login_page(AppState *state) {
     g_signal_connect(state->google_button, "clicked",
                      G_CALLBACK(on_google_login), state);
     gtk_box_append(GTK_BOX(card), state->google_button);
+    state->google_error = make_label("", "login-error");
+    gtk_widget_set_visible(state->google_error, FALSE);
+    gtk_box_append(GTK_BOX(card), state->google_error);
 
     state->google_cancel_button =
         gtk_button_new_with_label("Cancel Google login");
@@ -3923,6 +4364,9 @@ static GtkWidget *build_login_page(AppState *state) {
     g_signal_connect(signup_google, "clicked",
                      G_CALLBACK(on_google_login), state);
     gtk_box_append(GTK_BOX(signup_card), signup_google);
+    state->signup_google_error = make_label("", "login-error");
+    gtk_widget_set_visible(state->signup_google_error, FALSE);
+    gtk_box_append(GTK_BOX(signup_card), state->signup_google_error);
 
     GtkWidget *signup_footer =
         gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
@@ -3954,11 +4398,13 @@ static void on_window_destroy(GtkWidget *window, AppState *state) {
 
 static void load_css(GtkWidget *window) {
     GtkCssProvider *provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_path(provider, "src/styles/style.css");
+    char *path = resolve_install_path("assets/styles/style.css");
+    gtk_css_provider_load_from_path(provider, path);
     gtk_style_context_add_provider_for_display(
         gtk_widget_get_display(window), GTK_STYLE_PROVIDER(provider),
         GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(provider);
+    g_free(path);
 }
 
 static GtkWidget *build_app_shell(AppState *state) {
@@ -4040,11 +4486,17 @@ static void on_activate(GtkApplication *app, AppState *state) {
 }
 
 int aquaflow_run(int argc, char **argv) {
-    g_mkdir_with_parents("database", 0700);
-    g_mkdir_with_parents("exports", 0700);
-    g_mkdir_with_parents("backups", 0700);
-    if (!db_open("database/aquaflow.db") || !db_init()) {
-        fprintf(stderr, "AquaFlow database error: %s\n", db_error());
+    GError *error = NULL;
+    if (!initialize_app_paths(&error) ||
+        !configure_gtk_runtime(&error)) {
+        report_startup_error(
+            "AquaFlow startup error",
+            error ? error->message : "Could not initialize app paths.");
+        g_clear_error(&error);
+        return 1;
+    }
+    if (!db_open(database_path) || !db_init()) {
+        report_startup_error("AquaFlow database error", db_error());
         return 1;
     }
     AppState *state = g_new0(AppState, 1);

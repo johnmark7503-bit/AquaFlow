@@ -13,59 +13,66 @@ AquaFlow/
   src/app.h
   src/db.c / db.h        SQLite persistence and queries
   src/core.c / core.h    Validation and billing calculations
-  src/database/schema.sql
-  src/styles/style.css
+  assets/styles/style.css
+  resources.rc           Windows executable icon resource
+  build_dist.sh          Standalone MinGW64 release packaging
   tests/test_core.c
   tests/test_db.c
-  database/              Runtime SQLite database
-  exports/               CSV report output
-  backups/               SQLite backup output
+  dist/AquaFlow/         Standalone release output
   Makefile
 ```
 
-The runtime database is created automatically at `database/aquaflow.db`.
-No demonstration data is loaded by the application.
+User data is stored in `%APPDATA%\AquaFlow`: the SQLite database,
+`config\google_oauth.json`, backups, and exported reports. The database and
+tables are created automatically on first launch. Existing
+`database\aquaflow.db` and `config\google_oauth.json` files beside the
+executable are copied into AppData once if the corresponding AppData files do
+not already exist.
 
-## MSYS2 UCRT64 setup
+## Standalone Windows release
 
-1. Install [MSYS2](https://www.msys2.org/) and open **MSYS2 UCRT64**.
-2. Install the toolchain and libraries:
+Build the distributable from an **MSYS2 MinGW64** shell:
 
 ```bash
-pacman -Syu
 pacman -S --needed \
-  mingw-w64-ucrt-x86_64-gcc \
-  mingw-w64-ucrt-x86_64-gtk4 \
-  mingw-w64-ucrt-x86_64-sqlite3 \
-  mingw-w64-ucrt-x86_64-pkgconf \
+  mingw-w64-x86_64-gcc \
+  mingw-w64-x86_64-gtk4 \
+  mingw-w64-x86_64-sqlite3 \
+  mingw-w64-x86_64-json-glib \
+  mingw-w64-x86_64-libcurl \
+  mingw-w64-x86_64-pkgconf \
   make
+make dist
 ```
 
-3. Enter the project directory and build:
+The output is `dist/AquaFlow/`, with `bin/aquaflow.exe` and its runtime files.
+Copy that folder to the target Windows PC; VS Code and MSYS2 are not required
+to run it. `build_dist.sh` uses `ldd` on the application and dynamically loaded
+GdkPixbuf/GIO modules, copies non-Windows dependencies, and verifies the
+result with the MinGW prefix removed from the runtime search path.
 
-```bash
-cd /d/WaterManagement
-make clean
-make
-```
+The Windows executable icon is embedded from `resources/aquaflow.ico` by
+`resources.rc` and `windres` when the icon file is supplied. The icon is not
+currently present in the repository; add the provided `.ico` at that path
+before building to embed it. Without it, the release uses the default Windows
+application icon.
 
-4. Run:
+Normal launches use the Windows GUI subsystem and do not open a console.
+Use `--console` or set `AQUAFLOW_DEBUG=1` to enable debug output.
 
-```bash
-./AquaFlow.exe
-```
+## MSYS2 MinGW64 development setup
 
-The executable and required DLLs must remain in the UCRT64 environment when
-running outside the MSYS2 shell. For a standalone copy, use the UCRT64 DLL
-bundle or run from the UCRT64 terminal.
+Install MSYS2, open **MSYS2 MinGW64**, and install the packages above. Build
+and run from that terminal with `make` and `./AquaFlow.exe`. Use `make dist`
+for a standalone folder release.
 
 ## VS Code setup
 
 1. Open the project folder in VS Code.
 2. Install the C/C++ extension.
-3. Open a **MSYS2 UCRT64** terminal in VS Code.
+3. Open a **MSYS2 MinGW64** terminal in VS Code.
 4. Build with `make`.
-5. Use `gcc`/`pkg-config` from UCRT64; do not use the MinGW64 or MSVC toolchain.
+5. Use `gcc`/`pkg-config` from the MSYS2 MinGW64 environment.
 
 Recommended VS Code task:
 
@@ -87,10 +94,7 @@ Recommended VS Code task:
 ## Manual GCC build
 
 ```bash
-gcc -std=c11 -Wall -Wextra -Wpedantic -I src \
-  src/main.c src/app.c src/db.c src/core.c \
-  -o AquaFlow.exe \
-  $(pkg-config --cflags --libs gtk4 sqlite3)
+make
 ```
 
 ## Tests
@@ -109,8 +113,7 @@ Tests cover:
 - meter reading and bill generation
 - payment status updates
 
-For a direct Windows PowerShell build, use the UCRT64 `gcc.exe` and
-`pkg-config.exe` paths and pass the package flags to GCC.
+Use the MinGW64 `gcc.exe` and `pkg-config.exe` from an MSYS2 MinGW64 shell.
 
 ## Functional behavior
 
@@ -121,8 +124,8 @@ For a direct Windows PowerShell build, use the UCRT64 `gcc.exe` and
 - Payments update Paid or Partially Paid status.
 - Dashboard and charts query SQLite in real time.
 - Alerts are generated from readings above the configured threshold.
-- Reports export to `exports/aquaflow_report.csv`.
-- Settings create a SQLite backup in `backups/`.
+- Reports export under `%APPDATA%\AquaFlow\exports`.
+- Settings create SQLite backups under `%APPDATA%\AquaFlow\backups`.
 
 ## Database safety
 
@@ -136,10 +139,10 @@ backup API, so the database can be copied while the application is running.
 2. Configure the OAuth consent screen for an External or Internal app.
 3. Create an OAuth client of type **Desktop app**.
 4. Download the Desktop OAuth client JSON and save it as
-   `config/google_oauth.json`.
+   `%APPDATA%\AquaFlow\config\google_oauth.json`.
 5. Keep the downloaded `installed` object and its client ID, client secret,
    `auth_uri`, and `token_uri`.
-6. Keep `config/google_oauth.json` private; it is excluded by `.gitignore`.
+6. Keep `google_oauth.json` private; it is excluded by `.gitignore`.
 
 Use `config/google_oauth.example.json` as the template:
 
@@ -153,3 +156,9 @@ Use `config/google_oauth.example.json` as the template:
   }
 }
 ```
+
+## Database runtime
+
+AquaFlow uses SQLite, not MySQL or PostgreSQL. The SQLite runtime DLL is
+bundled with the standalone release when dynamically linked. No separate
+database server or database installation is required.

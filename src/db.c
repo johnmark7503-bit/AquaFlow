@@ -69,6 +69,77 @@ static double setting_double(const char *key, double fallback) {
     return result;
 }
 
+static bool upgrade_legacy_default_admin(void) {
+    sqlite3_stmt *stmt = NULL;
+    const char *select =
+        "SELECT id,password_salt,password_hash FROM users "
+        "WHERE email=? AND name=? AND auth_provider='local' LIMIT 1";
+    if (sqlite3_prepare_v2(database, select, -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error();
+        return false;
+    }
+    if (!bind_text(stmt, 1, "admin") ||
+        !bind_text(stmt, 2, "Administrator")) {
+        set_sqlite_error();
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_DONE) {
+        sqlite3_finalize(stmt);
+        return true;
+    }
+    if (rc != SQLITE_ROW) {
+        set_sqlite_error();
+        sqlite3_finalize(stmt);
+        return false;
+    }
+
+    int id = sqlite3_column_int(stmt, 0);
+    char *salt = g_strdup((const char *)sqlite3_column_text(stmt, 1));
+    char *stored_hash = g_strdup(
+        (const char *)sqlite3_column_text(stmt, 2));
+    sqlite3_finalize(stmt);
+    char *legacy_hash = hash_password(salt, "admin");
+    gboolean is_legacy_default =
+        g_strcmp0(legacy_hash, stored_hash) == 0;
+    g_free(legacy_hash);
+    g_free(salt);
+    if (!is_legacy_default) {
+        g_free(stored_hash);
+        return true;
+    }
+
+    char *new_salt = g_uuid_string_random();
+    char *new_hash = hash_password(new_salt, "admin123");
+    const char *update =
+        "UPDATE users SET password_salt=?,password_hash=? "
+        "WHERE id=? AND password_hash=?";
+    if (sqlite3_prepare_v2(database, update, -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error();
+        g_free(new_salt);
+        g_free(new_hash);
+        g_free(stored_hash);
+        return false;
+    }
+    bool ok = bind_text(stmt, 1, new_salt) &&
+              bind_text(stmt, 2, new_hash) &&
+              sqlite3_bind_int(stmt, 3, id) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 4, stored_hash, -1,
+                                SQLITE_TRANSIENT) == SQLITE_OK &&
+              step_done(stmt);
+    int finalize_rc = sqlite3_finalize(stmt);
+    if (finalize_rc != SQLITE_OK && ok) {
+        set_error("%s", sqlite3_errstr(finalize_rc));
+        ok = false;
+    }
+    g_free(new_salt);
+    g_free(new_hash);
+    g_free(stored_hash);
+    if (ok) g_print("AquaFlow: upgraded the built-in admin account.\n");
+    return ok;
+}
+
 bool db_open(const char *path) {
     if (database) db_close();
     int rc = sqlite3_open(path, &database);
@@ -140,7 +211,27 @@ bool db_init(void) {
         return false;
     }
     if (!exec_sql(schema)) return false;
-    db_user_create("Administrator", "admin", "admin");
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(database, "SELECT COUNT(*) FROM users",
+                           -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error();
+        return false;
+    }
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW) {
+        set_sqlite_error();
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    int user_count = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    if (user_count == 0) {
+        if (!db_user_create("Administrator", "admin", "admin123"))
+            return false;
+        g_print("AquaFlow: default admin account created (username: admin).\n");
+    } else if (!upgrade_legacy_default_admin()) {
+        return false;
+    }
     return true;
 }
 
@@ -187,7 +278,15 @@ bool db_user_create(const char *name, const char *email,
 }
 
 bool db_user_auth(const char *username, const char *password, User *out) {
-    if (!database || !username || !password || !out) return false;
+    error_message[0] = '\0';
+    if (!database) {
+        set_error("Database connection is not open");
+        return false;
+    }
+    if (!username || !password || !out) {
+        set_error("Invalid sign-in request");
+        return false;
+    }
     const char *sql =
         "SELECT id,name,email,password_hash,password_salt,auth_provider,"
         "COALESCE(google_id,''),COALESCE(avatar_url,''),created_at "
@@ -197,9 +296,15 @@ bool db_user_auth(const char *username, const char *password, User *out) {
         set_sqlite_error();
         return false;
     }
-    bool ok = bind_text(stmt, 1, username) &&
-              bind_text(stmt, 2, username);
-    if (ok && sqlite3_step(stmt) == SQLITE_ROW) {
+    if (!bind_text(stmt, 1, username) ||
+        !bind_text(stmt, 2, username)) {
+        set_sqlite_error();
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    int rc = sqlite3_step(stmt);
+    bool ok = false;
+    if (rc == SQLITE_ROW) {
         const char *salt = (const char *)sqlite3_column_text(stmt, 4);
         const char *stored_hash =
             (const char *)sqlite3_column_text(stmt, 3);
@@ -225,13 +330,19 @@ bool db_user_auth(const char *username, const char *password, User *out) {
                      sqlite3_column_text(stmt, 8));
             ok = true;
         } else {
-            ok = false;
+            set_error("Wrong password");
         }
         g_free(candidate);
+    } else if (rc == SQLITE_DONE) {
+        set_error("User not found");
     } else {
-        ok = false;
+        set_sqlite_error();
     }
-    sqlite3_finalize(stmt);
+    int finalize_rc = sqlite3_finalize(stmt);
+    if (finalize_rc != SQLITE_OK) {
+        set_error("%s", sqlite3_errstr(finalize_rc));
+        return false;
+    }
     return ok;
 }
 
@@ -247,6 +358,44 @@ bool db_user_update_name(int id, const char *name) {
               sqlite3_bind_int(stmt, 2, id) == SQLITE_OK &&
               step_done(stmt);
     sqlite3_finalize(stmt);
+    return ok;
+}
+
+bool db_user_update_profile(int id, const char *name, const char *email) {
+    if (!database || id <= 0 || !name || !*name || !email || !*email) {
+        set_error("Invalid account details");
+        return false;
+    }
+    const char *sql =
+        "UPDATE users SET name=?,email=? WHERE id=? "
+        "AND NOT EXISTS (SELECT 1 FROM users WHERE email=? AND id<>?)";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(database, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        set_sqlite_error();
+        return false;
+    }
+    bool ok = bind_text(stmt, 1, name) &&
+              bind_text(stmt, 2, email) &&
+              sqlite3_bind_int(stmt, 3, id) == SQLITE_OK &&
+              bind_text(stmt, 4, email) &&
+              sqlite3_bind_int(stmt, 5, id) == SQLITE_OK &&
+              step_done(stmt);
+    if (ok) {
+        sqlite3_reset(stmt);
+        sqlite3_finalize(stmt);
+        stmt = NULL;
+        const char *count_sql =
+            "SELECT changes()";
+        if (sqlite3_prepare_v2(database, count_sql, -1, &stmt, NULL) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW &&
+            sqlite3_column_int(stmt, 0) == 0) {
+            set_error("An account with this email already exists");
+            ok = false;
+        }
+        sqlite3_finalize(stmt);
+    } else {
+        sqlite3_finalize(stmt);
+    }
     return ok;
 }
 

@@ -3,6 +3,8 @@ AquaFlow.zip
 *.o
 *.db
 *.db-journal
+/build/
+/dist/
 exports/*
 backups/*
 tests/*.exe

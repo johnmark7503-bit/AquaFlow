@@ -7,6 +7,25 @@ int main(void) {
     remove("tests/test.db");
     assert(db_open("tests/test.db"));
     assert(db_init());
+    User admin;
+    assert(db_user_auth("admin", "admin123", &admin));
+    assert(strcmp(admin.name, "Administrator") == 0);
+    assert(!db_user_auth("admin", "admin", &admin));
+    assert(strcmp(db_error(), "Wrong password") == 0);
+    assert(db_user_change_password(admin.id, "admin123", "admin"));
+    db_close();
+    assert(db_open("tests/test.db"));
+    assert(db_init());
+    assert(db_user_auth("admin", "admin123", &admin));
+    assert(!db_user_auth("admin", "admin", &admin));
+    assert(!db_user_auth("missing", "password", &admin));
+    assert(strcmp(db_error(), "User not found") == 0);
+    assert(db_user_create("Test User", "user@example.com", "test-pass"));
+    User registered;
+    assert(db_user_auth("user@example.com", "test-pass", &registered));
+    assert(strcmp(registered.name, "Test User") == 0);
+    assert(db_user_auth("Test User", "test-pass", &registered));
+
     Household h = {
         .id = "H-100",
         .owner = "Test Owner",

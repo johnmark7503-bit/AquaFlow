@@ -109,6 +109,7 @@ bool db_user_create(const char *name, const char *email,
                     const char *password);
 bool db_user_auth(const char *username, const char *password, User *out);
 bool db_user_update_name(int id, const char *name);
+bool db_user_update_profile(int id, const char *name, const char *email);
 bool db_user_change_password(int id, const char *current_password,
                              const char *new_password);
 bool db_user_delete(int id);

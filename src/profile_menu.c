@@ -13,6 +13,11 @@ struct ProfileMenu {
     GtkWidget *button_email;
     GtkWidget *popover_name;
     GtkWidget *popover_email;
+    GtkWidget *item_my_profile;
+    GtkWidget *item_account_settings;
+    GtkWidget *item_change_password;
+    GtkWidget *item_help;
+    GtkWidget *item_logout;
 };
 
 typedef struct {
@@ -32,7 +37,7 @@ static void profile_menu_item_clicked(GtkButton *button, gpointer data) {
     gtk_popover_popdown(item->popover);
 }
 
-static void profile_menu_add_item(GtkWidget *list, const char *text,
+static GtkWidget *profile_menu_add_item(GtkWidget *list, const char *text,
                                   const char *icon_name, const char *css,
                                   ProfileMenuCallback callback,
                                   gpointer callback_data,
@@ -59,6 +64,7 @@ static void profile_menu_add_item(GtkWidget *list, const char *text,
     g_signal_connect(button, "clicked",
                      G_CALLBACK(profile_menu_item_clicked), item);
     gtk_box_append(GTK_BOX(list), button);
+    return button;
 }
 
 static GtkWidget *profile_menu_make_avatar(int size, GtkWidget **initial,
@@ -184,23 +190,28 @@ ProfileMenu *profile_menu_new(const char *name, const char *email,
     gtk_widget_add_css_class(list, "profile-menu-list");
     gtk_widget_set_hexpand(list, TRUE);
     gtk_widget_set_halign(list, GTK_ALIGN_FILL);
-    profile_menu_add_item(list, "My Profile", "avatar-default-symbolic",
-                          NULL, NULL, NULL, GTK_POPOVER(menu->popover));
-    profile_menu_add_item(list, "Account Settings",
-                          "preferences-system-symbolic", NULL, NULL, NULL,
-                          GTK_POPOVER(menu->popover));
+    menu->item_my_profile =
+        profile_menu_add_item(list, "My Profile", "system-users-symbolic",
+                              NULL, NULL, NULL, GTK_POPOVER(menu->popover));
+    menu->item_account_settings =
+        profile_menu_add_item(list, "Account Settings",
+                              "preferences-system-symbolic", NULL, NULL, NULL,
+                              GTK_POPOVER(menu->popover));
     gtk_box_append(GTK_BOX(list),
                    gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-    profile_menu_add_item(list, "Change Password",
-                          "changes-prevent-symbolic", NULL, NULL, NULL,
-                          GTK_POPOVER(menu->popover));
-    profile_menu_add_item(list, "Help & Support", "help-faq-symbolic",
-                          NULL, NULL, NULL, GTK_POPOVER(menu->popover));
+    menu->item_change_password =
+        profile_menu_add_item(list, "Change Password",
+                              "dialog-password-symbolic", NULL, NULL, NULL,
+                              GTK_POPOVER(menu->popover));
+    menu->item_help =
+        profile_menu_add_item(list, "Help & Support", "help-browser-symbolic",
+                              NULL, NULL, NULL, GTK_POPOVER(menu->popover));
     gtk_box_append(GTK_BOX(list),
                    gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-    profile_menu_add_item(list, "Logout", "system-log-out-symbolic",
-                          "logout-item", logout_callback, logout_data,
-                          GTK_POPOVER(menu->popover));
+    menu->item_logout =
+        profile_menu_add_item(list, "Logout", "system-log-out-symbolic",
+                              "logout-item", logout_callback, logout_data,
+                              GTK_POPOVER(menu->popover));
 
     GtkWidget *scroller = gtk_scrolled_window_new();
     gtk_widget_set_hexpand(scroller, TRUE);
@@ -259,6 +270,30 @@ void profile_menu_set_photo(ProfileMenu *menu, GdkPixbuf *pixbuf) {
     gtk_widget_set_visible(menu->button_initial, !visible);
     gtk_widget_set_visible(menu->popover_photo, visible);
     gtk_widget_set_visible(menu->popover_initial, !visible);
+}
+
+void profile_menu_set_item_callback(ProfileMenu *menu, const char *text,
+                                    ProfileMenuCallback callback,
+                                    gpointer callback_data) {
+    if (!menu || !text) return;
+    GtkWidget *button = NULL;
+    if (g_strcmp0(text, "My Profile") == 0)
+        button = menu->item_my_profile;
+    else if (g_strcmp0(text, "Account Settings") == 0)
+        button = menu->item_account_settings;
+    else if (g_strcmp0(text, "Change Password") == 0)
+        button = menu->item_change_password;
+    else if (g_strcmp0(text, "Help & Support") == 0)
+        button = menu->item_help;
+    else if (g_strcmp0(text, "Logout") == 0)
+        button = menu->item_logout;
+    if (!button) return;
+    ProfileMenuItemData *item =
+        g_object_get_data(G_OBJECT(button), "profile-menu-item");
+    if (item) {
+        item->callback = callback;
+        item->data = callback_data;
+    }
 }
 
 void profile_menu_free(ProfileMenu *menu) {
